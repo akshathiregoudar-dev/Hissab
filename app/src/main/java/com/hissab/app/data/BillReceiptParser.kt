@@ -47,7 +47,7 @@ data class TempScanTarget(
 object BillReceiptParser {
 
     // Update this model ID if Google updates its Gemini REST model lineup
-    private const val GEMINI_MODEL = "gemini-2.5-flash"
+    private const val GEMINI_MODEL = "gemini-3.5-flash-lite"
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
