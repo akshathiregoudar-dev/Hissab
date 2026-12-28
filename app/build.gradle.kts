@@ -2,18 +2,15 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
-    id("org.jetbrains.kotlin.plugin.serialization")
-    id("com.google.devtools.ksp")
     id("com.google.gms.google-services")
 }
 
-fun escapeBuildConfigString(raw: String): String {
-    return raw
-        .replace("\\", "\\\\")
-        .replace("\"", "\\\"")
-        .replace("\r", "")
-        .replace("\n", "")
-}
+val rawGeminiKey: String = (System.getenv("GEMINI_API_KEY") ?: "")
+    .trim()
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
+    .replace("\r", "")
+    .replace("\n", "")
 
 android {
     namespace = "com.hissab.app"
@@ -23,10 +20,19 @@ android {
         applicationId = "com.hissab.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
-        val geminiKey = escapeBuildConfigString(System.getenv("GEMINI_API_KEY") ?: "")
-        buildConfigField("String", "GEMINI_API_KEY", "\"$geminiKey\"")
+        versionCode = 4
+        versionName = "2.2"
+        buildConfigField("String", "GEMINI_API_KEY", "\"$rawGeminiKey\"")
+    }
+
+    // Fixed debug key so CI APK updates install over the old one without uninstalling.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
 
     buildTypes {
@@ -58,27 +64,21 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
     implementation(platform("androidx.compose:compose-bom:2025.01.00"))
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.ui:ui-tooling-preview")
-    implementation("androidx.navigation:navigation-compose:2.8.5")
 
-    // Offline Database (Room + KSP compiler) & Background Queue (WorkManager)
-    implementation("androidx.room:room-runtime:2.6.1")
-    implementation("androidx.room:room-ktx:2.6.1")
-    ksp("androidx.room:room-compiler:2.6.1")
-    implementation("androidx.work:work-runtime-ktx:2.10.0")
-
-    // Real-time Sync & Anonymous Auth
+    // Real-time Sync & Anonymous Auth (gracefully degrades to offline local mode)
     implementation(platform("com.google.firebase:firebase-bom:33.7.0"))
     implementation("com.google.firebase:firebase-firestore-ktx")
     implementation("com.google.firebase:firebase-auth-ktx")
-    implementation("com.google.firebase:firebase-messaging-ktx")
 
-    // Networking for Gemini Bill Parsing (runs when back on Wi-Fi)
+    // Networking for scan-only Gemini bill parsing
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
 
     // Unit testing
     testImplementation("junit:junit:4.13.2")
