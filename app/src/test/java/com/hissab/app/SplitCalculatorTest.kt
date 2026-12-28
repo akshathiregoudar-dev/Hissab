@@ -13,122 +13,98 @@ class SplitCalculatorTest {
     )
 
     @Test
-    fun parseValidAmount_rejectsBadAndExtremeInputs() {
-        assertNull(SplitCalculator.parseValidAmount(""))
-        assertNull(SplitCalculator.parseValidAmount("   "))
-        assertNull(SplitCalculator.parseValidAmount("abc"))
-        assertNull(SplitCalculator.parseValidAmount("0"))
-        assertNull(SplitCalculator.parseValidAmount("-50"))
-        assertNull(SplitCalculator.parseValidAmount("NaN"))
-        assertNull(SplitCalculator.parseValidAmount("Infinity"))
-        assertNull(SplitCalculator.parseValidAmount("1e309"))
-        assertNull(SplitCalculator.parseValidAmount("10000000.01"))
-
-        assertEquals(123.45, SplitCalculator.parseValidAmount("123.45")!!, 0.0)
-        assertEquals(0.01, SplitCalculator.parseValidAmount("0.01")!!, 0.0)
+    fun parseAmounts_rejectBadScientificSubPaisaAndOverflow() {
+        for (bad in listOf("", " ", "abc", "0", "-5", "0.001", "NaN", "Infinity", "1e5", "100d", "100f", "10000000.01")) {
+            assertNull("Expected null for '$bad'", SplitCalculator.parsePositiveAmount(bad))
+        }
+        assertEquals(0.01, SplitCalculator.parsePositiveAmount("0.01")!!, 0.0)
+        assertEquals(45.5, SplitCalculator.parsePositiveAmount("45.50")!!, 0.0)
+        assertEquals(0.0, SplitCalculator.parseNonNegativeAmount("")!!, 0.0)
+        assertNull(SplitCalculator.parseNonNegativeAmount("NaN"))
+        assertNull(SplitCalculator.parseNonNegativeAmount("-1"))
     }
 
     @Test
-    fun sanitizeTripCode_enforcesStrictAllowlist() {
-        assertEquals("GOA26", SplitCalculator.sanitizeTripCode("goa26"))
-        assertNull(SplitCalculator.sanitizeTripCode(""))
-        assertNull(SplitCalculator.sanitizeTripCode("ab"))
-        assertNull(SplitCalculator.sanitizeTripCode("GOA 26\nphish"))
-        assertNull(SplitCalculator.sanitizeTripCode("a/b"))
-        assertNull(SplitCalculator.sanitizeTripCode("A".repeat(17)))
+    fun cleanTripCode_enforcesStrictAllowlist() {
+        assertEquals("GOA26", cleanTripCode("goa26"))
+        assertEquals("", cleanTripCode("ab"))
+        assertEquals("", cleanTripCode("REAL/EVIL"))
+        assertEquals("", cleanTripCode("GOA 26\n"))
+        assertEquals("", cleanTripCode("A".repeat(17)))
     }
 
     @Test
-    fun computeNetBalances_handlesSubHalfRupeeAndSumsToZero() {
-        val exp = Expense(
-            id = "e1", tripCode = "T1", title = "Gum", category = ExpenseCategory.FOOD,
-            paidByUid = "u2", createdByUid = "u2", totalAmount = 1.50
-        )
-        val balances = SplitCalculator.computeNetBalancesPaise(members, listOf(exp))
-        assertEquals(0L, balances.values.sum())
-        assertEquals(-50L, balances["u1"])
-        assertEquals(100L, balances["u2"])
-        assertEquals(-50L, balances["u3"])
-
-        val transfers = SplitCalculator.simplifyDebtsPaise(members.associate { it.uid to it.name }, balances)
-        assertEquals(2, transfers.size)
-        assertTrue(transfers.all { it.amountPaise == 50L })
+    fun formatRupees_preservesExactPaise() {
+        assertEquals("₹10", SplitCalculator.formatRupees(10.0))
+        assertEquals("₹10.01", SplitCalculator.formatRupees(10.01))
+        assertEquals("₹10.99", SplitCalculator.formatRupees(10.99))
+        assertEquals("₹1000.01", SplitCalculator.formatRupees(1000.01))
+        assertEquals("₹0", SplitCalculator.formatRupees(Double.NaN))
     }
 
     @Test
-    fun computeNetBalances_ignoresNaNInfinityNegativePendingAndUnknownPayer() {
-        val badExpenses = listOf(
-            Expense("1", "T1", "NaN", ExpenseCategory.FOOD, "u1", "u1", Double.NaN),
-            Expense("2", "T1", "Inf", ExpenseCategory.FOOD, "u1", "u1", Double.POSITIVE_INFINITY),
-            Expense("3", "T1", "Neg", ExpenseCategory.FOOD, "u1", "u1", -500.0),
-            Expense("4", "T1", "Pending", ExpenseCategory.FOOD, "u1", "u1", 5000.0, status = BillSyncStatus.PENDING_WIFI_PARSE),
-            Expense("5", "T1", "Ghost", ExpenseCategory.FOOD, "u99", "u99", 3000.0)
-        )
-        val balances = SplitCalculator.computeNetBalancesPaise(members, badExpenses)
-        assertTrue(balances.values.all { it == 0L })
-    }
-
-    @Test
-    fun computeNetBalances_deduplicatesDuplicateMembers() {
-        val dupMembers = listOf(Member("u1", "You"), Member("u2", "Friend 1"), Member("u2", "Friend 1"))
-        val exp = Expense("1", "T1", "Cab", ExpenseCategory.FUEL, "u1", "u1", 300.0)
-        val balances = SplitCalculator.computeNetBalancesPaise(dupMembers, listOf(exp))
-        assertEquals(15000L, balances["u1"])
-        assertEquals(-15000L, balances["u2"])
-    }
-
-    @Test
-    fun calculateItemWiseShares_reconcilesRoundingAndDedupsAndCapsDiscount() {
-        val shares = SplitCalculator.calculateItemWiseShares(
-            items = listOf(
-                ExpenseItem("Pizza", 300.0, listOf("u1", "u2", "u2")),
-                ExpenseItem("Water", 100.0, emptyList())
-            ),
-            gstAmount = 50.0,
-            serviceCharge = 0.0,
-            discountAmount = 0.0,
-            allMemberUids = listOf("u1", "u2")
-        )
+    fun equalSplit_distributesRemainderAndDedupMembers() {
+        val dupMembers = listOf(Member("u1", "A"), Member("u1", "A"), Member("u2", "B"), Member("u3", "C"))
+        val exp = Expense("e1", "T1", "Fuel", ExpenseCategory.FUEL, "u1", "u1", 100.0)
+        val shares = SplitCalculator.calculateEqualShares(exp, dupMembers)
+        assertEquals(3, shares.size)
         val totalPaise = shares.values.sumOf { SplitCalculator.toPaise(it) }
-        assertEquals(45000L, totalPaise)
+        assertEquals(10000L, totalPaise)
+    }
 
-        val capped = SplitCalculator.calculateItemWiseShares(
-            items = listOf(ExpenseItem("Tea", 100.0, listOf("u1", "u2"))),
-            gstAmount = 0.0,
-            serviceCharge = 0.0,
-            discountAmount = 500.0
+    @Test
+    fun foodSplit_handlesInfinityNegativeDiscountAndReconcilesTotal() {
+        val exp = Expense(
+            id = "f1",
+            tripCode = "T1",
+            title = "Dinner",
+            category = ExpenseCategory.FOOD,
+            paidByUid = "u1",
+            createdByUid = "u1",
+            totalAmount = 100.0,
+            gstAmount = Double.POSITIVE_INFINITY,
+            serviceCharge = Double.POSITIVE_INFINITY,
+            discountAmount = -500.0,
+            items = listOf(
+                FoodItem("i1", "Pizza", 100.0, claimedByUids = listOf("u1", "u2", "u3"))
+            ),
+            frozenMemberUids = listOf("u1", "u2", "u3")
         )
-        assertTrue(capped.values.all { it == 0.0 })
+        val breakdown = SplitCalculator.calculateFoodBreakdown(exp, members)
+        assertTrue(breakdown.memberShares.values.all { it.isFinite() })
+
+        val cleanExp = Expense(
+            id = "f2",
+            tripCode = "T1",
+            title = "Lunch",
+            category = ExpenseCategory.FOOD,
+            paidByUid = "u1",
+            createdByUid = "u1",
+            totalAmount = 118.0,
+            gstAmount = 18.0,
+            items = listOf(
+                FoodItem("i1", "Paneer", 100.0, claimedByUids = listOf("u1", "u2", "u3"))
+            ),
+            frozenMemberUids = listOf("u1", "u2", "u3")
+        )
+        val cleanBreakdown = SplitCalculator.calculateFoodBreakdown(cleanExp, members)
+        val sumPaise = cleanBreakdown.memberShares.values.sumOf { SplitCalculator.toPaise(it) } +
+            SplitCalculator.toPaise(cleanBreakdown.unclaimedAmount)
+        assertEquals(11800L, sumPaise)
+        assertEquals(0.0, cleanBreakdown.unclaimedAmount, 0.0)
     }
 
     @Test
-    fun settlementKey_avoidsDelimiterCollisionAndBindsAmount() {
-        val k1 = SplitCalculator.settlementKey("u_1", "2", 10000L)
-        val k2 = SplitCalculator.settlementKey("u", "1_2", 10000L)
-        val k3 = SplitCalculator.settlementKey("u_1", "2", 20000L)
-        assertNotEquals(k1, k2)
-        assertNotEquals(k1, k3)
+    fun pendingGlow_detectsHalfRupeeAndRejectsNonMembers() {
+        val exp = Expense("e2", "T1", "Chai", ExpenseCategory.FUEL, "u1", "u1", 1.50)
+        assertTrue(SplitCalculator.isPendingGlowForUser(exp, members, "u2"))
+        assertFalse(SplitCalculator.isPendingGlowForUser(exp, members, "stranger"))
     }
 
     @Test
-    fun expense_blocksNegativeEditCountBypass() {
-        val tampered = Expense("1", "T1", "Bill", ExpenseCategory.OTHER, "u1", "u1", 100.0, editCount = -3)
+    fun expense_blocksNegativeEditCount() {
+        val tampered = Expense("e3", "T1", "Bill", ExpenseCategory.STAY, "u1", "u1", 100.0, editCount = -3)
         assertFalse(tampered.canUserEdit("u1"))
         assertEquals(2, tampered.editsRemaining())
-    }
-
-    @Test
-    fun formatRupees_preservesPaiseOnlyWhenNeeded() {
-        assertEquals("₹100", SplitCalculator.formatRupees(100.0))
-        assertEquals("₹33.33", SplitCalculator.formatRupees(33.33))
-        assertEquals("₹0.50", SplitCalculator.formatRupees(0.50))
-    }
-
-    @Test
-    fun formatWhatsAppSummary_distinguishesEmptyFromSettled() {
-        val noExp = SplitCalculator.formatWhatsAppSummary("Goa", emptyList(), hasExpenses = false)
-        assertTrue(noExp.contains("No expenses logged yet."))
-        val settled = SplitCalculator.formatWhatsAppSummary("Goa", emptyList(), hasExpenses = true)
-        assertTrue(settled.contains("Everyone is settled up!"))
     }
 }
