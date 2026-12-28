@@ -1,17 +1,11 @@
 package com.hissab.app.ui.screens
 
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PersonRemove
 import androidx.compose.material.icons.rounded.WarningAmber
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 
 @Composable
 fun ExpenseWarningDialog(
@@ -20,40 +14,121 @@ fun ExpenseWarningDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    var submitted by remember { mutableStateOf(false) }
-
     AlertDialog(
-        onDismissRequest = { if (!submitted) onDismiss() },
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        iconContentColor = MaterialTheme.colorScheme.primary,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
+        textContentColor = MaterialTheme.colorScheme.onSurface,
         icon = { Icon(Icons.Rounded.WarningAmber, contentDescription = null) },
-        title = { Text(if (isEdit) "Use 1 Edit Chance?" else "Double-Check Entry") },
+        title = { Text(if (isEdit) "Use 1 Edit Chance?" else "Double-Check Before Upload") },
         text = {
             Text(
                 if (isEdit) {
-                    "Check amounts carefully before saving. You have $editsRemaining edit(s) left for this bill—nobody else can change it."
+                    "Double-check your details. This will use 1 of your remaining $editsRemaining edit(s) — nobody else can edit this entry, and all entered amounts remain locked."
                 } else {
-                    "Verify the bill photo and amount before uploading. Only you can edit this entry, and you only get 2 chances."
-                }
+                    "Type and verify carefully! Only you can edit this entry (max 2 chances), and item/bill amounts lock once entered."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface
             )
         },
         confirmButton = {
             Button(
-                enabled = !submitted,
-                onClick = {
-                    if (!submitted) {
-                        submitted = true
-                        onConfirm()
-                    }
-                }
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                )
             ) {
                 Text(if (isEdit) "Save Edit" else "Upload Expense")
             }
         },
         dismissButton = {
-            TextButton(
-                enabled = !submitted,
-                onClick = onDismiss
+            TextButton(onClick = onDismiss) {
+                Text("Recheck", color = MaterialTheme.colorScheme.primary)
+            }
+        }
+    )
+}
+
+@Composable
+fun FreezeSelectionConfirmDialog(
+    selectedCount: Int,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        iconContentColor = MaterialTheme.colorScheme.primary,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
+        textContentColor = MaterialTheme.colorScheme.onSurface,
+        icon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
+        title = { Text("Freeze Your Selection?") },
+        text = {
+            Text(
+                if (selectedCount == 0) {
+                    "You selected 0 items (₹0). Once frozen, you can't change this choice — the uploader will see you claimed nothing."
+                } else {
+                    "You selected $selectedCount item(s). Once you tap Freeze, your choices are locked and cannot be edited."
+                },
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                )
             ) {
-                Text("Recheck")
+                Text("OK, Freeze")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Go Back", color = MaterialTheme.colorScheme.primary)
+            }
+        }
+    )
+}
+
+@Composable
+fun RemoveMemberConfirmDialog(
+    memberName: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        iconContentColor = MaterialTheme.colorScheme.error,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
+        textContentColor = MaterialTheme.colorScheme.onSurface,
+        icon = { Icon(Icons.Rounded.PersonRemove, contentDescription = null) },
+        title = { Text("Remove $memberName?") },
+        text = {
+            Text(
+                "Removes $memberName from this expense only (not the trip). Use this when they genuinely didn't share this bill.",
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError
+                )
+            ) {
+                Text("Remove")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = MaterialTheme.colorScheme.primary)
             }
         }
     )
