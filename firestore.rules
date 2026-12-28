@@ -1,0 +1,158 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isTripMember(tripCode) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/trips/$(tripCode)/members/$(request.auth.uid));
+    }
+
+    function isValidMoney(v) {
+      return v is number && v >= 0 && v <= 10000000;
+    }
+
+    function isPositiveMoney(v) {
+      return v is number && v > 0 && v <= 10000000;
+    }
+
+    match /trips/{tripCode} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() && tripCode.matches('^[A-Za-z0-9]{3,16}$');
+
+      // Trip members directory: each user can only manage their own doc;
+      // manual local_* placeholders may only be created by signed-in trip members
+      // and never overwritten once created.
+      match /members/{memberId} {
+        allow read: if isSignedIn();
+
+        allow create: if isSignedIn()
+          && request.resource.data.keys().hasOnly(['uid', 'name'])
+          && request.resource.data.uid == memberId
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.name.size() <= 40
+          && (
+            memberId == request.auth.uid
+            || (memberId.matches('^local_[A-Za-z0-9-]{4,40}$') && isTripMember(tripCode))
+          );
+
+        allow update: if isSignedIn()
+          && request.auth.uid == memberId
+          && request.resource.data.keys().hasOnly(['uid', 'name'])
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.name.size() <= 40;
+
+        allow delete: if false;
+      }
+
+      // Expenses with creator-only edits (max 2), locked amounts/items/taxes,
+      // and restricted Food claiming.
+      match /expenses/{expenseId} {
+        allow read: if isSignedIn() && isTripMember(tripCode);
+
+        allow create: if isSignedIn()
+          && isTripMember(tripCode)
+          && request.resource.data.tripCode == tripCode
+          && request.resource.data.id == expenseId
+          && request.resource.data.createdByUid == request.auth.uid
+          && request.resource.data.paidByUid == request.auth.uid
+          && request.resource.data.editCount == 0
+          && request.resource.data.amountLocked == true
+          && request.resource.data.title is string
+          && request.resource.data.title.size() > 0
+          && request.resource.data.title.size() <= 80
+          && request.resource.data.category in ['FOOD', 'FUEL', 'STAY']
+          && isPositiveMoney(request.resource.data.totalAmount)
+          && isValidMoney(request.resource.data.gstAmount)
+          && isValidMoney(request.resource.data.serviceCharge)
+          && isValidMoney(request.resource.data.discountAmount)
+          && request.resource.data.items is list
+          && request.resource.data.excludedMemberUids.size() == 0
+          && request.resource.data.frozenMemberUids.size() == 0
+          && request.resource.data.settledMemberUids.size() == 0;
+
+        allow update: if isSignedIn()
+          && isTripMember(tripCode)
+          && request.resource.data.tripCode == resource.data.tripCode
+          && request.resource.data.id == resource.data.id
+          && request.resource.data.createdByUid == resource.data.createdByUid
+          && request.resource.data.paidByUid == resource.data.paidByUid
+          && request.resource.data.totalAmount == resource.data.totalAmount
+          && request.resource.data.amountLocked == resource.data.amountLocked
+          && request.resource.data.category == resource.data.category
+          && request.resource.data.gstAmount == resource.data.gstAmount
+          && request.resource.data.serviceCharge == resource.data.serviceCharge
+          && request.resource.data.discountAmount == resource.data.discountAmount
+          && request.resource.data.aiScanned == resource.data.aiScanned
+          && request.resource.data.timestamp == resource.data.timestamp
+          && (
+            // Case A: Creator editing title ONLY within 2-edit limit
+            (
+              request.auth.uid == resource.data.createdByUid
+              && resource.data.editCount < 2
+              && request.resource.data.editCount == resource.data.editCount + 1
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title', 'editCount'])
+              && request.resource.data.title is string
+              && request.resource.data.title.size() > 0
+              && request.resource.data.title.size() <= 80
+            )
+            // Case B: Creator updating settled / excluded lists ONLY without incrementing editCount
+            || (
+              request.auth.uid == resource.data.createdByUid
+              && request.resource.data.editCount == resource.data.editCount
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['settledMemberUids', 'excludedMemberUids', 'items'])
+            )
+            // Case C: Unfrozen, non-excluded participant freezing their OWN Food item claims once
+            || (
+              resource.data.category == 'FOOD'
+              && !(request.auth.uid in resource.data.frozenMemberUids)
+              && !(request.auth.uid in resource.data.excludedMemberUids)
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['items', 'frozenMemberUids'])
+              && request.resource.data.frozenMemberUids.hasAll(resource.data.frozenMemberUids)
+              && request.resource.data.frozenMemberUids.size() == resource.data.frozenMemberUids.size() + 1
+              && (request.auth.uid in request.resource.data.frozenMemberUids)
+            )
+          );
+
+        allow delete: if false;
+      }
+
+      // Strictly private 1-on-1 micro-loans ("Lend" tab)
+      // ONLY lender and borrower can ever read or interact with a loan.
+      match /microLoans/{loanId} {
+        allow read: if isSignedIn()
+          && (request.auth.uid == resource.data.lenderUid
+              || request.auth.uid == resource.data.borrowerUid);
+
+        allow create: if isSignedIn()
+          && isTripMember(tripCode)
+          && request.resource.data.id == loanId
+          && request.resource.data.tripCode == tripCode
+          && request.auth.uid == request.resource.data.lenderUid
+          && request.resource.data.borrowerUid is string
+          && request.resource.data.borrowerUid != request.auth.uid
+          && request.resource.data.lenderName is string
+          && request.resource.data.borrowerName is string
+          && request.resource.data.reason is string
+          && request.resource.data.reason.size() <= 80
+          && isPositiveMoney(request.resource.data.amount)
+          && request.resource.data.isSettled == false;
+
+        // One-way settlement transition only: false -> true (no un-settling or tampering)
+        allow update: if isSignedIn()
+          && request.auth.uid == resource.data.lenderUid
+          && resource.data.isSettled == false
+          && request.resource.data.isSettled == true
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isSettled', 'settledAt']);
+
+        allow delete: if false;
+      }
+    }
+  }
+}
