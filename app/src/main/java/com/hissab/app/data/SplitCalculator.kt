@@ -1,47 +1,42 @@
 package com.hissab.app.data
 
-import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
 object SplitCalculator {
 
-    const val MAX_AMOUNT_RUPEES = 10_000_000.0
-    const val MAX_AMOUNT_PAISE = 1_000_000_000L
+    private const val MAX_PAISE = 1_000_000_000L
 
-    private val TRIP_CODE_REGEX = Regex("^[A-Za-z0-9]{3,16}$")
-
-    fun parseValidAmount(raw: String): Double? {
+    /** Strict amount parser rejecting blank, non-finite, scientific-overflow, < ₹0.01, and > ₹1 Cr. */
+    fun parsePositiveAmount(raw: String): Double? {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return null
+        if (trimmed.any { it == 'd' || it == 'D' || it == 'f' || it == 'F' || it == 'e' || it == 'E' }) return null
         val value = trimmed.toDoubleOrNull() ?: return null
-        if (!value.isFinite() || value <= 0.0 || value > MAX_AMOUNT_RUPEES) return null
+        if (!value.isFinite() || value < MIN_MONEY_RUPEES || value > MAX_MONEY_RUPEES) return null
         val paise = (value * 100.0).roundToLong()
-        if (paise <= 0L || paise > MAX_AMOUNT_PAISE) return null
+        if (paise < 1L || paise > MAX_PAISE) return null
         return paise / 100.0
+    }
+
+    /** Strict non-negative charge parser (GST / Service Charge / Discount). */
+    fun parseNonNegativeAmount(raw: String): Double? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return 0.0
+        if (trimmed.any { it == 'd' || it == 'D' || it == 'f' || it == 'F' || it == 'e' || it == 'E' }) return null
+        val value = trimmed.toDoubleOrNull() ?: return null
+        if (!value.isFinite() || value < 0.0 || value > MAX_MONEY_RUPEES) return null
+        return toPaise(value) / 100.0
     }
 
     fun toPaise(amount: Double): Long {
         if (!amount.isFinite()) return 0L
-        val clamped = amount.coerceIn(-MAX_AMOUNT_RUPEES, MAX_AMOUNT_RUPEES)
-        return (clamped * 100.0).roundToLong()
+        return (amount.coerceIn(-MAX_MONEY_RUPEES, MAX_MONEY_RUPEES) * 100.0).roundToLong()
     }
 
     fun fromPaise(paise: Long): Double = paise / 100.0
 
-    /**
-     * Escaped settlement key binding both UIDs (length-prefixed to avoid '_' collisions)
-     * and the exact transfer amount in paise (so changed/flipped debts never stay stale-settled).
-     */
-    fun settlementKey(fromUid: String, toUid: String, amountPaise: Long): String {
-        return "${fromUid.length}:$fromUid->${toUid.length}:$toUid@$amountPaise"
-    }
-
-    fun sanitizeTripCode(raw: String?): String? {
-        val trimmed = raw?.trim() ?: return null
-        return if (TRIP_CODE_REGEX.matches(trimmed)) trimmed.uppercase(Locale.US) else null
-    }
-
+    /** Exact integer-paise formatting (fixes IEEE-754 .01 / .99 truncation). */
     fun formatRupees(amount: Double): String {
         val paise = toPaise(amount)
         val whole = paise / 100L
@@ -54,206 +49,313 @@ object SplitCalculator {
         }
     }
 
+    private fun roundMoney(value: Double): Double = fromPaise(toPaise(value))
+
+    fun activeMembersForExpense(expense: Expense, members: List<Member>): List<Member> {
+        val excluded = expense.excludedMemberUids.toSet()
+        return members
+            .filter { it.uid.isNotBlank() && it.uid !in excluded }
+            .distinctBy { it.uid }
+    }
+
     /**
-     * Exact integer-paise item-wise split:
-     * - Deduplicates assignedMemberUids per item
-     * - Rejects negative/non-finite prices, GST, service charge, and discounts
-     * - Assigns unassigned items across [allMemberUids] instead of dropping them
-     * - Caps discount at (subtotal + gst + serviceCharge)
-     * - Distributes rounding remainder paise so shares sum exactly to the net bill total
+     * Exact integer-paise Food item-wise split with proportional GST, service charge, and discount.
+     * - Deduplicates active members and claimedByUids
+     * - Prevents 0.0 * Infinity = NaN
+     * - Uses largest-remainder paise allocation so claimed shares never drift
      */
-    fun calculateItemWiseShares(
-        items: List<ExpenseItem>,
-        gstAmount: Double,
-        serviceCharge: Double,
-        discountAmount: Double,
-        allMemberUids: List<String> = emptyList()
-    ): Map<String, Double> {
-        val safeGst = if (gstAmount.isFinite() && gstAmount >= 0.0) toPaise(gstAmount) else 0L
-        val safeService = if (serviceCharge.isFinite() && serviceCharge >= 0.0) toPaise(serviceCharge) else 0L
-        val safeDiscount = if (discountAmount.isFinite() && discountAmount >= 0.0) toPaise(discountAmount) else 0L
+    fun calculateFoodBreakdown(
+        expense: Expense,
+        members: List<Member>
+    ): FoodBreakdown {
+        val activeMembers = activeMembersForExpense(expense, members)
+        val activeUidSet = activeMembers.map { it.uid }.toSet()
+        val memberNameByUid = members.distinctBy { it.uid }.associate { it.uid to it.name }
 
-        val fallbackMembers = allMemberUids.filter { it.isNotBlank() }.distinct()
-        val rawSubtotalsPaise = linkedMapOf<String, Long>()
+        val itemsSubtotalPaise = expense.items.sumOf { toPaise(sanitizeMoney(it.price)) }
+        val gstPaise = toPaise(sanitizeMoney(expense.gstAmount))
+        val svcPaise = toPaise(sanitizeMoney(expense.serviceCharge))
+        val grossPaise = itemsSubtotalPaise + gstPaise + svcPaise
+        val discountPaise = toPaise(sanitizeMoney(expense.discountAmount)).coerceAtMost(grossPaise)
+        val billTotalPaise = (grossPaise - discountPaise).coerceAtLeast(0L)
 
-        items.forEach { item ->
-            if (!item.price.isFinite() || item.price <= 0.0) return@forEach
-            val itemPaise = toPaise(item.price)
-            if (itemPaise <= 0L) return@forEach
+        val claimedRawPaise = linkedMapOf<String, Long>()
+        activeMembers.forEach { claimedRawPaise[it.uid] = 0L }
+        val unclaimedItems = mutableListOf<FoodItem>()
+        var unclaimedRawPaise = 0L
 
-            val assignees = item.assignedMemberUids
-                .filter { it.isNotBlank() }
+        expense.items.forEach { item ->
+            val itemPaise = toPaise(sanitizeMoney(item.price))
+            val validClaimants = item.claimedByUids
+                .filter { it in activeUidSet }
                 .distinct()
-                .ifEmpty { fallbackMembers }
 
-            if (assignees.isEmpty()) return@forEach
-
-            val base = itemPaise / assignees.size
-            val rem = (itemPaise % assignees.size).toInt()
-            assignees.forEachIndexed { idx, uid ->
-                val share = base + if (idx < rem) 1L else 0L
-                rawSubtotalsPaise[uid] = (rawSubtotalsPaise[uid] ?: 0L) + share
+            if (validClaimants.isEmpty()) {
+                unclaimedItems.add(item)
+                unclaimedRawPaise += itemPaise
+            } else {
+                val base = itemPaise / validClaimants.size
+                val rem = (itemPaise % validClaimants.size).toInt()
+                validClaimants.forEachIndexed { idx, uid ->
+                    val add = base + if (idx < rem) 1L else 0L
+                    claimedRawPaise[uid] = (claimedRawPaise[uid] ?: 0L) + add
+                }
             }
         }
 
-        val totalSubtotalPaise = rawSubtotalsPaise.values.sum()
-        if (totalSubtotalPaise <= 0L) return emptyMap()
+        // Largest-remainder allocation across all claimants + unclaimed bucket so sum == billTotalPaise exactly.
+        val memberSharesPaise = linkedMapOf<String, Long>()
+        val unclaimedAdjustedPaise: Long
 
-        val grossTotalPaise = totalSubtotalPaise + safeGst + safeService
-        val effectiveDiscountPaise = safeDiscount.coerceAtMost(grossTotalPaise)
-        val netTotalPaise = grossTotalPaise - effectiveDiscountPaise
-        if (netTotalPaise <= 0L) {
-            return rawSubtotalsPaise.keys.associateWith { 0.0 }
+        if (itemsSubtotalPaise <= 0L || billTotalPaise <= 0L) {
+            activeMembers.forEach { memberSharesPaise[it.uid] = 0L }
+            unclaimedAdjustedPaise = billTotalPaise
+        } else {
+            val buckets = claimedRawPaise.entries.map { it.key to it.value }.toMutableList()
+            buckets.add("__UNCLAIMED__" to unclaimedRawPaise)
+
+            val floors = LongArray(buckets.size)
+            val rems = DoubleArray(buckets.size)
+            var allocated = 0L
+
+            buckets.forEachIndexed { idx, (_, raw) ->
+                val exact = billTotalPaise.toDouble() * (raw.toDouble() / itemsSubtotalPaise.toDouble())
+                val f = exact.toLong()
+                floors[idx] = f
+                rems[idx] = exact - f
+                allocated += f
+            }
+
+            var leftover = (billTotalPaise - allocated).toInt()
+            val order = buckets.indices.sortedByDescending { rems[it] }
+            var k = 0
+            while (leftover > 0 && order.isNotEmpty()) {
+                floors[order[k % order.size]] += 1L
+                leftover--
+                k++
+            }
+
+            var uPaise = 0L
+            buckets.forEachIndexed { idx, (key, _) ->
+                if (key == "__UNCLAIMED__") uPaise = floors[idx] else memberSharesPaise[key] = floors[idx]
+            }
+            unclaimedAdjustedPaise = uPaise
         }
 
-        // Largest-remainder distribution in integer paise so sum == netTotalPaise exactly.
-        val entries = rawSubtotalsPaise.entries.toList()
-        val floors = LongArray(entries.size)
-        val remainders = DoubleArray(entries.size)
-        var allocated = 0L
+        val memberShares = memberSharesPaise.mapValues { fromPaise(it.value) }
+        val unclaimedAmount = fromPaise(unclaimedAdjustedPaise)
 
-        entries.forEachIndexed { idx, (_, subtotal) ->
-            val exact = netTotalPaise.toDouble() * (subtotal.toDouble() / totalSubtotalPaise.toDouble())
-            val floorVal = exact.toLong()
-            floors[idx] = floorVal
-            remainders[idx] = exact - floorVal
-            allocated += floorVal
+        val frozenSet = expense.frozenMemberUids.toSet()
+        val pendingMemberUids = activeMembers
+            .filter { it.uid !in frozenSet }
+            .map { it.uid }
+
+        val zeroClaimMemberUids = activeMembers
+            .filter { it.uid in frozenSet && (memberSharesPaise[it.uid] ?: 0L) == 0L }
+            .map { it.uid }
+
+        val smartAlertMessage = buildSmartAlertMessage(
+            unclaimedItems = unclaimedItems,
+            unclaimedAmount = unclaimedAmount,
+            pendingMemberUids = pendingMemberUids,
+            zeroClaimMemberUids = zeroClaimMemberUids,
+            memberNameByUid = memberNameByUid,
+            adjMultiplier = if (itemsSubtotalPaise > 0L) billTotalPaise.toDouble() / itemsSubtotalPaise.toDouble() else 1.0
+        )
+
+        return FoodBreakdown(
+            memberShares = memberShares,
+            unclaimedItems = unclaimedItems,
+            unclaimedAmount = unclaimedAmount,
+            pendingMemberUids = pendingMemberUids,
+            zeroClaimMemberUids = zeroClaimMemberUids,
+            smartAlertMessage = smartAlertMessage
+        )
+    }
+
+    private fun buildSmartAlertMessage(
+        unclaimedItems: List<FoodItem>,
+        unclaimedAmount: Double,
+        pendingMemberUids: List<String>,
+        zeroClaimMemberUids: List<String>,
+        memberNameByUid: Map<String, String>,
+        adjMultiplier: Double
+    ): String? {
+        if (unclaimedAmount < MIN_MONEY_RUPEES && unclaimedItems.isEmpty() && pendingMemberUids.isEmpty()) {
+            return null
         }
 
-        var leftover = (netTotalPaise - allocated).toInt()
-        val order = entries.indices.sortedByDescending { remainders[it] }
-        var k = 0
-        while (leftover > 0 && order.isNotEmpty()) {
-            floors[order[k % order.size]] += 1L
-            leftover--
-            k++
+        val parts = mutableListOf<String>()
+
+        if (unclaimedItems.isNotEmpty() || unclaimedAmount >= MIN_MONEY_RUPEES) {
+            val itemNames = unclaimedItems.joinToString(", ") {
+                val estTotal = roundMoney(sanitizeMoney(it.price) * adjMultiplier)
+                "${it.name} (~${formatRupees(estTotal)} incl. tax)"
+            }
+            if (itemNames.isNotEmpty()) {
+                parts.add("Unclaimed balance: ${formatRupees(unclaimedAmount)} — nobody selected: $itemNames.")
+            } else {
+                parts.add("Unclaimed balance: ${formatRupees(unclaimedAmount)} remains unassigned on this bill.")
+            }
         }
 
+        if (pendingMemberUids.isNotEmpty()) {
+            val names = pendingMemberUids.joinToString(", ") { memberNameByUid[it] ?: "Friend" }
+            parts.add("Waiting for OK freeze from: $names.")
+        }
+
+        if (zeroClaimMemberUids.isNotEmpty() && (unclaimedAmount >= MIN_MONEY_RUPEES || unclaimedItems.isNotEmpty())) {
+            val names = zeroClaimMemberUids.joinToString(", ") { memberNameByUid[it] ?: "Friend" }
+            parts.add("Check with $names (locked with ₹0 claimed). If they truly didn't eat, tap Remove next to their name.")
+        }
+
+        return parts.joinToString("\n")
+    }
+
+    /**
+     * Exact integer-paise equal split with remainder distribution so sum(shares) == total.
+     */
+    fun calculateEqualShares(
+        expense: Expense,
+        members: List<Member>
+    ): Map<String, Double> {
+        val active = activeMembersForExpense(expense, members)
+        if (active.isEmpty()) return emptyMap()
+        val totalPaise = toPaise(expense.computedBillTotal())
+        val base = totalPaise / active.size
+        val rem = (totalPaise % active.size).toInt()
         val result = linkedMapOf<String, Double>()
-        entries.forEachIndexed { idx, (uid, _) ->
-            result[uid] = fromPaise(floors[idx])
+        active.forEachIndexed { idx, member ->
+            result[member.uid] = fromPaise(base + if (idx < rem) 1L else 0L)
         }
         return result
     }
 
-    /**
-     * Exact integer-paise balance calculation:
-     * - Deduplicates members by uid
-     * - Skips pending unparsed bills, invalid/non-finite/non-positive amounts
-     * - Skips expenses whose paidByUid is missing/not in members (prevents phantom creditors)
-     * - Distributes division remainder paise deterministically so sum(balances) == 0 exactly
-     */
-    fun computeNetBalances(
-        members: List<Member>,
-        expenses: List<Expense>
+    fun calculateShares(
+        expense: Expense,
+        members: List<Member>
     ): Map<String, Double> {
-        return computeNetBalancesPaise(members, expenses).mapValues { fromPaise(it.value) }
-    }
-
-    fun computeNetBalancesPaise(
-        members: List<Member>,
-        expenses: List<Expense>
-    ): Map<String, Long> {
-        val uniqueMembers = members.filter { it.uid.isNotBlank() }.distinctBy { it.uid }
-        if (uniqueMembers.isEmpty()) return emptyMap()
-
-        val validUids = uniqueMembers.map { it.uid }.toSet()
-        val balances = linkedMapOf<String, Long>()
-        uniqueMembers.forEach { balances[it.uid] = 0L }
-
-        expenses.forEach { expense ->
-            if (expense.status == BillSyncStatus.PENDING_WIFI_PARSE ||
-                expense.status == BillSyncStatus.SYNCING ||
-                expense.status == BillSyncStatus.FAILED
-            ) return@forEach
-            if (!expense.totalAmount.isFinite() || expense.totalAmount <= 0.0) return@forEach
-            if (expense.paidByUid !in validUids) return@forEach
-
-            val totalPaise = toPaise(expense.totalAmount)
-            if (totalPaise <= 0L) return@forEach
-
-            val baseShare = totalPaise / uniqueMembers.size
-            val remainder = (totalPaise % uniqueMembers.size).toInt()
-            uniqueMembers.forEachIndexed { idx, member ->
-                val share = baseShare + if (idx < remainder) 1L else 0L
-                balances[member.uid] = (balances[member.uid] ?: 0L) - share
-            }
-            balances[expense.paidByUid] = (balances[expense.paidByUid] ?: 0L) + totalPaise
+        return if (expense.category == ExpenseCategory.FOOD && expense.items.isNotEmpty()) {
+            calculateFoodBreakdown(expense, members).memberShares
+        } else {
+            calculateEqualShares(expense, members)
         }
-        return balances
     }
 
     /**
-     * Exact integer-paise debt simplification with 1-paisa precision (no ₹0.50 write-off).
+     * Returns what [userUid] privately owes to the expense payer.
+     * Payer always owes 0.0 to themselves; excluded members owe 0.0.
      */
-    fun simplifyDebts(
-        members: Map<String, String>,
-        netBalances: Map<String, Double>
-    ): List<SettlementTransfer> {
-        val paiseMap = netBalances.mapValues { toPaise(it.value) }
-        return simplifyDebtsPaise(members, paiseMap)
+    fun amountUserOwes(
+        expense: Expense,
+        members: List<Member>,
+        userUid: String
+    ): Double {
+        if (userUid == expense.effectivePayerUid) return 0.0
+        if (userUid in expense.excludedMemberUids) return 0.0
+        val shares = calculateShares(expense, members)
+        return shares[userUid] ?: 0.0
     }
 
-    fun simplifyDebtsPaise(
-        members: Map<String, String>,
-        netBalancesPaise: Map<String, Long>
-    ): List<SettlementTransfer> {
-        val debtors = netBalancesPaise
-            .filter { it.value < 0L }
-            .map { it.key to abs(it.value) }
-            .sortedByDescending { it.second }
-            .toMutableList()
-        val creditors = netBalancesPaise
-            .filter { it.value > 0L }
-            .map { it.key to it.value }
-            .sortedByDescending { it.second }
-            .toMutableList()
+    /**
+     * True when this entry should glow bright orange for [userUid].
+     * Uses consistent ₹0.01 threshold so small debts are never hidden as "Settled".
+     */
+    fun isPendingGlowForUser(
+        expense: Expense,
+        members: List<Member>,
+        userUid: String
+    ): Boolean {
+        val active = activeMembersForExpense(expense, members)
+        val activeUids = active.map { it.uid }.toSet()
+        val payerUid = expense.effectivePayerUid
 
-        val transfers = mutableListOf<SettlementTransfer>()
-        var i = 0
-        var j = 0
-
-        while (i < debtors.size && j < creditors.size) {
-            val (debtorUid, debtPaise) = debtors[i]
-            val (creditorUid, creditPaise) = creditors[j]
-            val settledPaise = minOf(debtPaise, creditPaise)
-
-            if (settledPaise > 0L) {
-                transfers.add(
-                    SettlementTransfer(
-                        fromUid = debtorUid,
-                        fromName = members[debtorUid] ?: "Unknown ($debtorUid)",
-                        toUid = creditorUid,
-                        toName = members[creditorUid] ?: "Unknown ($creditorUid)",
-                        amount = fromPaise(settledPaise),
-                        amountPaise = settledPaise
-                    )
-                )
+        if (userUid != payerUid) {
+            if (userUid !in activeUids) return false
+            if (userUid in expense.settledMemberUids) return false
+            if (expense.category == ExpenseCategory.FOOD && expense.items.isNotEmpty()) {
+                if (userUid !in expense.frozenMemberUids) return true
             }
-
-            debtors[i] = debtorUid to (debtPaise - settledPaise)
-            creditors[j] = creditorUid to (creditPaise - settledPaise)
-            if (debtors[i].second == 0L) i++
-            if (creditors[j].second == 0L) j++
+            return amountUserOwes(expense, members, userUid) >= MIN_MONEY_RUPEES
         }
-        return transfers
+
+        // Payer/uploader view
+        val activeOthers = active.filter { it.uid != payerUid }
+        val shares = calculateShares(expense, members)
+        val settled = expense.settledMemberUids.toSet()
+
+        val anyUnsettledMember = activeOthers.any { m ->
+            val owes = shares[m.uid] ?: 0.0
+            owes >= MIN_MONEY_RUPEES && m.uid !in settled
+        }
+        if (anyUnsettledMember) return true
+
+        if (expense.category == ExpenseCategory.FOOD && expense.items.isNotEmpty()) {
+            val breakdown = calculateFoodBreakdown(expense, members)
+            if (breakdown.unclaimedAmount >= MIN_MONEY_RUPEES || breakdown.pendingMemberUids.isNotEmpty()) {
+                return true
+            }
+        }
+        return false
     }
 
-    fun formatWhatsAppSummary(
+    fun needsFoodPickFromUser(expense: Expense, userUid: String): Boolean {
+        return expense.category == ExpenseCategory.FOOD &&
+            expense.items.isNotEmpty() &&
+            userUid !in expense.excludedMemberUids &&
+            userUid !in expense.settledMemberUids &&
+            userUid !in expense.frozenMemberUids
+    }
+
+    fun formatPrivateWhatsAppSummary(
         tripName: String,
-        transfers: List<SettlementTransfer>,
-        hasExpenses: Boolean = transfers.isNotEmpty()
+        currentUserUid: String,
+        members: List<Member>,
+        expenses: List<Expense>
     ): String {
+        val memberMap = members.distinctBy { it.uid }.associate { it.uid to it.name }
         val sb = StringBuilder()
-        sb.appendLine("*Hissab — $tripName Settlement*")
+        sb.appendLine("*Hissab — $tripName*")
         sb.appendLine("----------------------")
-        when {
-            !hasExpenses -> sb.appendLine("No expenses logged yet.")
-            transfers.isEmpty() -> sb.appendLine("Everyone is settled up!")
-            else -> transfers.forEach { t ->
-                val status = if (t.isSettled) " [SETTLED]" else ""
-                sb.appendLine("• ${t.fromName} → ${t.toName}: ${formatRupees(t.amount)}$status")
+        if (expenses.isEmpty()) {
+            sb.appendLine("No expenses logged yet.")
+            return sb.toString().trim()
+        }
+        val totalTripSpend = expenses.sumOf { it.computedBillTotal() }
+        sb.appendLine("Total expenses logged: ${expenses.size} (${formatRupees(totalTripSpend)})")
+
+        val myPendingBills = expenses.filter {
+            it.effectivePayerUid != currentUserUid && isPendingGlowForUser(it, members, currentUserUid)
+        }
+        val myUploadedOpen = expenses.filter {
+            it.effectivePayerUid == currentUserUid && isPendingGlowForUser(it, members, currentUserUid)
+        }
+
+        if (myPendingBills.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("*My pending updates:*")
+            myPendingBills.forEach { exp ->
+                val payer = memberMap[exp.effectivePayerUid] ?: "Friend"
+                if (needsFoodPickFromUser(exp, currentUserUid)) {
+                    sb.appendLine("• [${exp.category.label}] ${exp.title} (by $payer) — tap app to pick items")
+                } else {
+                    val myShare = amountUserOwes(exp, members, currentUserUid)
+                    sb.appendLine("• [${exp.category.label}] ${exp.title} (by $payer) — ${formatRupees(myShare)} pending")
+                }
             }
+        }
+
+        if (myUploadedOpen.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("*Bills I uploaded (open):*")
+            myUploadedOpen.forEach { exp ->
+                sb.appendLine("• [${exp.category.label}] ${exp.title} — waiting for settlement in Hissab")
+            }
+        }
+
+        if (myPendingBills.isEmpty() && myUploadedOpen.isEmpty()) {
+            sb.appendLine()
+            sb.appendLine("All clear on my end!")
         }
         return sb.toString().trim()
     }
