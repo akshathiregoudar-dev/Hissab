@@ -39,7 +39,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           if [ -z "$GEMINI_API_KEY" ]; then
-            echo "::warning::GEMINI_API_KEY secret is not set; bill photo OCR parsing will be disabled."
+            echo "::warning::GEMINI_API_KEY secret is not set; receipt OCR scanning will be disabled."
           fi
 
       - name: Run Unit Tests
